@@ -1,3 +1,5 @@
+mod huggingface;
+
 use rust_dpo::{Example, Model};
 use std::error::Error;
 use std::fs::File;
@@ -7,7 +9,8 @@ use std::path::Path;
 const USAGE: &str = "Usage:
   rust-dpo sft DATA BASE EPOCHS RATE
   rust-dpo train DATA BASE POLICY EPOCHS RATE BETA [LORA_RANK]
-  rust-dpo score POLICY PROMPT COMPLETION";
+  rust-dpo score POLICY PROMPT COMPLETION
+  rust-dpo {hf-train|hf-eval|hf-inspect|hf-split|hf-judge|hf-export} --help";
 
 fn load_examples(path: &str) -> Result<Vec<Example>, Box<dyn Error>> {
     let mut examples = Vec::new();
@@ -80,6 +83,7 @@ fn fit(
 
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args {
+        [cmd, ..] if cmd.starts_with("hf-") => huggingface::run(args)?,
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{USAGE}"),
         [cmd, data, base, epochs, rate] if cmd == "sft" => {
             let examples = load_examples(data)?;
