@@ -17,7 +17,7 @@ import transformers
 import trl
 from evaluate import evaluate, judge
 from huggingface_hub import snapshot_download
-from models import Checkpoint, files_digest
+from models import Checkpoint, adapter_digest, files_digest
 from peft import LoraConfig, TaskType, prepare_model_for_kbit_training
 from preferences import digest, load, overlap, split_rows
 from runs import (
@@ -26,6 +26,7 @@ from runs import (
     publish_directory,
     register_run,
     run_lock,
+    verify_checkpoint,
     write_json,
 )
 from transformers import set_seed
@@ -35,7 +36,9 @@ from trl import DPOConfig
 def cache_scores(trainer, dataset, run, split, identity, batch_size):
     path = run / f"reference-{split}-{digest(identity)}.json"
     if path.exists():
-        chosen, rejected = json.loads(path.read_text())
+        checksum, chosen, rejected = json.loads(path.read_text())
+        if checksum != digest([path.name, chosen, rejected]):
+            raise ValueError(f"corrupted reference scores in {path}")
     else:
         chosen, rejected = [], []
         trainer.model.eval()
@@ -44,10 +47,11 @@ def cache_scores(trainer, dataset, run, split, identity, batch_size):
                 dataset[i] for i in range(start, min(start + batch_size, len(dataset)))
             ]
             batch = trainer._prepare_inputs(trainer.data_collator(records))
-            c, r = trainer.compute_ref_log_probs(batch)
+            with trainer.accelerator.autocast():
+                c, r = trainer.compute_ref_log_probs(batch)
             chosen.extend(c.float().tolist())
             rejected.extend(r.float().tolist())
-        write_json(path, [chosen, rejected])
+        write_json(path, [digest([path.name, chosen, rejected]), chosen, rejected])
     return dataset.add_column("ref_chosen_logps", chosen).add_column(
         "ref_rejected_logps", rejected
     )
@@ -58,6 +62,16 @@ def train(opts, base, tok, training, validation):
     run = Path(opts["run_dir"] or (str(output) + ".run")).resolve()
     if output == run or output in run.parents:
         raise ValueError("run directory must be outside the final model directory")
+    cuda = opts["device"] == "cuda"
+    if cuda and torch.cuda.is_available():
+        memory = base.weight_memory()
+        copies = 2 if opts["full"] or opts["adapter"] else 1
+        minimum = copies * memory["nf4_min_bytes" if opts["nf4"] else "bf16_bytes"]
+        free, _ = torch.cuda.mem_get_info()
+        if minimum > free:
+            raise ValueError(
+                f"weights alone require at least {minimum} bytes, only {free} free on CUDA"
+            )
     run_options = {
         k: v for k, v in opts.items() if k not in ("resume_from", "run_dir", "output")
     }
@@ -74,11 +88,7 @@ def train(opts, base, tok, training, validation):
             ["train.py", "models.py", "preferences.py", "runs.py"],
         ),
         "eval_data": validation.fingerprint() if validation else None,
-        "adapter_digest": files_digest(
-            opts["adapter"], ["adapter*.json", "*.safetensors"]
-        )
-        if opts["adapter"]
-        else None,
+        "adapter_digest": adapter_digest(opts["adapter"]) if opts["adapter"] else None,
         "versions": {
             name: version(name)
             for name in (
@@ -162,7 +172,6 @@ def train(opts, base, tok, training, validation):
                 "validation": validation.report if validation else None,
             },
         )
-        cuda = opts["device"] == "cuda"
         args = DPOConfig(
             output_dir=str(run),
             seed=opts["seed"],
@@ -181,8 +190,12 @@ def train(opts, base, tok, training, validation):
             gradient_checkpointing_kwargs={"use_reentrant": False},
             save_strategy="steps",
             save_steps=opts["save_steps"],
+            save_total_limit=opts["save_total_limit"],
             eval_steps=opts["eval_steps"],
             eval_strategy="steps" if validation else "no",
+            metric_for_best_model="eval_loss"
+            if opts["best"] or opts["patience"]
+            else None,
             report_to="none",
             logging_steps=1,
             logging_nan_inf_filter=False,
@@ -197,6 +210,7 @@ def train(opts, base, tok, training, validation):
             peft_config=config,
             callbacks=[LogMetrics(run)],
         )
+        trainer.patience = opts["patience"]
         if opts["precompute_reference"]:
             trainer.train_dataset = cache_scores(
                 trainer,
@@ -226,8 +240,11 @@ def train(opts, base, tok, training, validation):
         result = trainer.train(resume_from_checkpoint=opts["resume_from"])
         if result.global_step < 1 or not math.isfinite(result.training_loss):
             raise ValueError("training did not complete a finite DPO update")
-        if validation:
-            trainer.evaluate()
+        best = trainer.state.best_global_step
+        if best and best != result.global_step:
+            checkpoint = run / f"checkpoint-{best}"
+            verify_checkpoint(checkpoint, run)
+            trainer._load_from_checkpoint(str(checkpoint))
         with publish_directory(output) as stage:
             if opts["full"]:
                 model.save_pretrained(
@@ -240,12 +257,16 @@ def train(opts, base, tok, training, validation):
             tok.save_pretrained(stage)
             if not opts["full"]:
                 write_json(stage / "base_identity.json", identity["base"])
+                if ref_choice == "initial-adapter":
+                    write_json(stage / "reference.json", identity["adapter_digest"])
         write_json(
             run / "execution.json",
             {
                 "schema_version": 1,
                 "base": identity["base"],
                 "steps": result.global_step,
+                "best_step": best,
+                "best_eval_loss": trainer.state.best_metric,
                 "operation": "full-dpo" if opts["full"] else "lora-dpo",
                 "dtype": "nf4" if opts["nf4"] else ("bf16" if cuda else "fp32"),
                 "metrics": result.metrics,
@@ -359,6 +380,8 @@ def dispatch(opts):
             "checkpoint_qualification": "unverified",
             "quantized": bool(getattr(base.config, "quantization_config", None)),
         }
+        if opts["memory"]:
+            report["weight_memory"] = base.weight_memory()
         if opts["run_dir"]:
             evidence = json.loads(
                 (Path(opts["run_dir"]) / "execution.json").read_text()
@@ -433,5 +456,11 @@ def dispatch(opts):
 def main(opts):
     try:
         dispatch(opts)
-    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (
+        ValueError,
+        OSError,
+        RuntimeError,
+        UserWarning,
+        subprocess.CalledProcessError,
+    ) as error:
         sys.exit(f"{opts['action']}: {error}")

@@ -126,7 +126,12 @@ def exercise(root, binary, nf4=False):
         "source": "target",
     }
     training = data(
-        "train", [row, dict(row, prompt="two", chosen="bad", rejected="good question")]
+        "train",
+        [
+            row,
+            dict(row, prompt="two", chosen="bad", rejected="good question"),
+            dict(row, prompt="one two"),
+        ],
     )
     validation = data(
         "validation",
@@ -152,7 +157,7 @@ def exercise(root, binary, nf4=False):
         model.save_pretrained(root / name, max_shard_size="40KB")
         tok.save_pretrained(root / name)
 
-    def train(family, name, *extra):
+    def train(family, name, *extra, pairs=training):
         cli(
             name,
             "hf-train",
@@ -163,7 +168,7 @@ def exercise(root, binary, nf4=False):
             "--device",
             "cpu",
             "--data",
-            training,
+            pairs,
             "--learning-rate",
             "0.01",
             "--max-steps",
@@ -202,17 +207,14 @@ def exercise(root, binary, nf4=False):
         "--out",
         split,
     )
-    assert (
-        len((split / "train.jsonl").read_text().splitlines())
-        == len((split / "eval.jsonl").read_text().splitlines())
-        == 1
-    )
+    assert len((split / "train.jsonl").read_text().splitlines()) == 2
+    assert len((split / "eval.jsonl").read_text().splitlines()) == 1
 
     for name, model, _ in checkpoints():
         save(name, model)
     cmd = [
         "--batch-size",
-        "2",
+        "3",
         "--eval-steps",
         "1",
         "--eval-data",
@@ -224,6 +226,7 @@ def exercise(root, binary, nf4=False):
         cli(
             "preflight",
             "hf-inspect",
+            "--memory",
             "--model",
             root / "llama",
             "--data",
@@ -239,6 +242,8 @@ def exercise(root, binary, nf4=False):
     )
     assert len(inspect["data"]["invalid"]) == 1 and inspect["overlap"]["prompt_id"] == 1
     assert inspect["execution"]["steps"] == 3
+    assert inspect["weight_memory"]["bf16_bytes"] == 20640 * 2
+    assert (root / "adapter.run/metrics.jsonl").read_text().count('"eval_loss"') == 3
     cli(
         "split leakage",
         "hf-train",
@@ -267,13 +272,57 @@ def exercise(root, binary, nf4=False):
         )
         original = load_file(root / name / filename)
         restored = load_file(root / (name + "-replay") / filename)
+        losses = [
+            json.loads((p / "execution.json").read_text())["metrics"]["train_loss"]
+            for p in (run, replay)
+        ]
+        assert losses[0] == losses[1]
+        metrics = json.loads((replay / "execution.json").read_text())["metrics"]
+        assert math.isclose(
+            metrics["train_steps_per_second"] * metrics["train_runtime"], 2
+        )
         assert original.keys() == restored.keys()
         for key in original:
             torch.testing.assert_close(original[key], restored[key], atol=0, rtol=0)
         return original
 
     original = check_replay("llama", "adapter", "adapter_model.safetensors", cmd)
-    train("llama", "uncached", *[arg for arg in cmd if arg != "--precompute-reference"])
+    # Opposing validation preferences should select step 1 and stop at step 2.
+    opposite = dict(row, prompt="three question", chosen="bad", rejected="good")
+    train(
+        "llama",
+        "early",
+        "--eval-data",
+        data("opposite", [opposite]),
+        "--eval-steps",
+        "1",
+        "--patience",
+        "1",
+        "--save-total-limit",
+        "1",
+        pairs=data("single", [row]),
+    )
+    run = root / "early.run"
+    result = json.loads((run / "execution.json").read_text())
+    assert (result["best_step"], result["steps"]) == (1, 2)
+    filename = "adapter_model.safetensors"
+    selected = load_file(root / "early" / filename)
+    torch.testing.assert_close(selected, load_file(run / "checkpoint-1" / filename))
+    assert (run / "checkpoint-2" / filename).exists()
+    # Two microbatches of 2 and 1 pairs must match a batch of 3.
+    train(
+        "llama",
+        "uncached",
+        "--batch-size",
+        "2",
+        "--gradient-accumulation-steps",
+        "2",
+        "--save-total-limit",
+        "1",
+    )
+    assert [p.name for p in (root / "uncached.run").glob("checkpoint-*")] == [
+        "checkpoint-3"
+    ]
     uncached = load_file(root / "uncached" / "adapter_model.safetensors")
     for key in original:
         torch.testing.assert_close(original[key], uncached[key], atol=1e-6, rtol=1e-5)
@@ -316,6 +365,16 @@ def exercise(root, binary, nf4=False):
     for label, family, flags in [
         ("base", "llama", []),
         ("lora", "llama", ["--adapter", root / "adapter"]),
+        (
+            "warm",
+            "llama",
+            [
+                "--adapter",
+                root / "warm-initial-adapter",
+                "--reference",
+                root / "adapter",
+            ],
+        ),
         ("full", "qwen3_5", ["--policy", root / "full"]),
     ]:
         out = root / ("report-" + label)
@@ -340,8 +399,23 @@ def exercise(root, binary, nf4=False):
             assert report["margin_change"]["tie"] == 2 and math.isclose(
                 report["mean_loss"], math.log(2)
             )
+        if label == "warm":
+            assert (
+                report["reference"]
+                == json.loads((root / "report-lora/summary.json").read_text())["policy"]
+            )
+            cli(
+                "wrong report",
+                "hf-judge",
+                "--report",
+                out,
+                "--ratings",
+                root / "votes.jsonl",
+                fails=True,
+            )
+        items = (out / "blind.jsonl").read_text().splitlines()
         ratings = data(
-            "votes", [{"id": 0, "winner": "tie"}, {"id": 1, "winner": "tie"}]
+            "votes", [{"id": json.loads(item)["id"], "winner": "tie"} for item in items]
         )
         judged = json.loads(
             cli("judge-" + label, "hf-judge", "--report", out, "--ratings", ratings)

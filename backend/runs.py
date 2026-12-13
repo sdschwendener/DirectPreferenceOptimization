@@ -4,11 +4,13 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import torch
+from models import files_digest
 from peft import PeftModel
 from transformers import TrainerCallback
 from transformers.trainer import TRAINING_ARGS_NAME
@@ -78,9 +80,75 @@ class LogMetrics(TrainerCallback):
 
 
 class Trainer(DPOTrainer):
+    attempt_steps = 0
+    attempt_pairs = 0
+
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
         # Both splits already carry the exact token IDs used by preflight and hf-eval.
         return dataset
+
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        batches, count = super().get_batch_samples(epoch_iterator, num_batches, device)
+        # Trainer averages microbatch means. Give every pair equal weight even
+        # when the final microbatch in an accumulation window is smaller.
+        sizes = [len(batch["input_ids"]) // 2 for batch in batches]
+        self.attempt_steps += bool(batches)
+        self.attempt_pairs += sum(sizes)
+        if len(set(sizes)) > 1:
+            total = sum(sizes)
+            for batch, size in zip(batches, sizes):
+                batch["loss_scale"] = size * len(batches) / total
+        return batches, count
+
+    def compute_loss(self, model, inputs, **kwargs):
+        scale = inputs.pop("loss_scale", None)
+        loss = super().compute_loss(model, inputs, **kwargs)
+        return loss if scale is None else loss * scale
+
+    def _get_grad_norm(self, model, grad_norm=None):
+        norm = super()._get_grad_norm(model, grad_norm)
+        if not torch.isfinite(self._tr_loss) or not torch.isfinite(norm):
+            raise ValueError("non-finite DPO loss or gradient before optimizer update")
+        return norm
+
+    def log(self, logs, start_time=None):
+        # Resume and early stopping both invalidate the planned step/sample counts.
+        if "train_runtime" in logs:
+            duration = max(logs["train_runtime"], 1e-9)
+            logs["train_steps_per_second"] = self.attempt_steps / duration
+            logs["train_samples_per_second"] = self.attempt_pairs / duration
+        super().log(logs, start_time)
+
+    def _finalize_training(self, *args, **kwargs):
+        # The trainer resets the sum on resume but divides by lifetime steps.
+        # We log every step, and checkpoint history excludes discarded attempts.
+        self._total_loss_scalar = sum(
+            r["loss"] for r in self.state.log_history if "loss" in r
+        )
+        return super()._finalize_training(*args, **kwargs)
+
+    def _out_of_patience(self):
+        best = self.state.best_global_step
+        return (
+            self.patience
+            and best
+            and (self.state.global_step - best >= self.patience * self.state.eval_steps)
+        )
+
+    def _determine_best_metric(self, metrics, trial):
+        improved = super()._determine_best_metric(metrics, trial)
+        if self._out_of_patience():
+            self.control.should_training_stop = True
+        if improved or self.control.should_training_stop:
+            self.control.should_save = True
+        return improved
+
+    def _run_epoch(self, *args, **kwargs):
+        # A crash can leave a final checkpoint awaiting publication mid-epoch.
+        if self.state.global_step >= self.state.max_steps or self._out_of_patience():
+            self.control.should_training_stop = True
+            return
+        return super()._run_epoch(*args, **kwargs)
 
     def _save(self, output_dir=None, state_dict=None):
         if isinstance(self.model, PeftModel):
@@ -103,30 +171,54 @@ class Trainer(DPOTrainer):
                 super()._save_checkpoint(model, trial)
             finally:
                 self.args.output_dir = str(run)
-            (Path(staging) / name).rename(run / name)
+            checkpoint = Path(staging) / name
+            if self.state.best_global_step == self.state.global_step:
+                # Only persist the step. Transformers points at the temporary directory.
+                self.state.best_model_checkpoint = None
+                self.state.save_to_json(checkpoint / "trainer_state.json")
+            write_json(checkpoint / "checksum", checkpoint_digest(checkpoint, run))
+            checkpoint.rename(run / name)
+        if self.args.save_total_limit:
+            for old in checkpoints(run)[: -self.args.save_total_limit]:
+                if (
+                    old.name != f"checkpoint-{self.state.best_global_step}"
+                    and (old / "checksum").is_file()
+                ):
+                    shutil.rmtree(old)
+
+
+def checkpoints(run):
+    return sorted(
+        (p for p in run.glob("checkpoint-*") if p.is_dir() and p.name[11:].isdigit()),
+        key=lambda p: int(p.name[11:]),
+    )
+
+
+def checkpoint_digest(checkpoint, run):
+    return [
+        checkpoint.name,
+        files_digest(run, ["manifest.json"]),
+        files_digest(checkpoint, ["*.*"]),
+    ]
+
+
+def verify_checkpoint(checkpoint, run):
+    expected = json.loads((checkpoint / "checksum").read_text())
+    if checkpoint_digest(checkpoint, run) != expected:
+        raise ValueError("checkpoint files are missing or corrupted")
 
 
 def register_run(run, identity, resume):
     path = run / "manifest.json"
     if resume:
         checkpoint = Path(resume).resolve()
-        if (
-            checkpoint.parent != run
-            or not (checkpoint / "trainer_state.json").is_file()
-        ):
-            raise ValueError(
-                "resume requires a completed checkpoint from the selected run"
-            )
+        saved = checkpoints(run)
+        if not saved or checkpoint != saved[-1]:
+            raise ValueError("resume from the latest completed checkpoint in this run")
         if json.loads(path.read_text()) != identity:
             raise ValueError("checkpoint and requested run identities differ")
-        newer = [
-            p
-            for p in run.glob("checkpoint-*")
-            if p.name[11:].isdigit() and int(p.name[11:]) > int(checkpoint.name[11:])
-        ]
-        if newer:
-            raise ValueError("resume from the latest completed checkpoint in this run")
-    elif path.exists():
+        verify_checkpoint(checkpoint, run)
+    elif path.exists() or checkpoints(run):
         raise ValueError(
             f"existing run {run} requires --resume-from or a fresh --run-dir"
         )

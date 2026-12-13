@@ -7,9 +7,11 @@ import random
 import statistics
 from collections import defaultdict
 from pathlib import Path
+from uuid import uuid4
 
 import torch
-from models import Checkpoint, files_digest
+from models import Checkpoint, adapter_digest
+from preferences import encode
 from runs import publish_directory, write_json
 
 
@@ -48,11 +50,12 @@ def score_rows(model, tok, rows, device, budget):
             text = tok.decode(new_ids, skip_special_tokens=True)
             eos = model.generation_config.eos_token_id
             stop_ids = eos if isinstance(eos, list) else [eos]
+            truncated = len(new_ids) == budget and new_ids[-1] not in stop_ids
             result.update(
                 text=text,
                 generated_tokens=len(new_ids),
-                truncated=len(new_ids) == budget and new_ids[-1] not in stop_ids,
-                exact=text.strip() == row["chosen"].strip(),
+                truncated=truncated,
+                exact=not truncated and text.strip() == row["chosen"].strip(),
             )
         scores.append(result)
     return scores
@@ -137,40 +140,63 @@ def judge(opts):
 
 def evaluate(opts, base, tok, prefs):
     rows, device, budget = prefs.rows, opts["device"], opts["generate"]
-    reference = base.identity()
-    policy = reference
+    reference = policy = base.identity()
+    initial = opts.get("reference")
+    if opts["adapter"] and initial != "base":
+        recorded = Path(opts["adapter"]) / "reference.json"
+        if initial:
+            reference = {"base": policy, "adapter_digest": adapter_digest(initial)}
+        if recorded.exists() and reference.get("adapter_digest") != json.loads(
+            recorded.read_text()
+        ):
+            raise ValueError(
+                "pass --reference with the starting adapter directory or 'base'"
+            )
     with publish_directory(opts["out"]) as stage:
         model = base.load(device, opts["nf4"])
+        if initial and initial != "base":
+            model = base.attach(model, initial)
         original = score_rows(model, tok, rows, device, budget)
-        if opts["policy"]:
+        if opts["policy"] or (initial and initial != "base"):
             del model
             gc.collect()
-            tuned = Checkpoint(opts["policy"])
+        if opts["policy"]:
+            tuned = Checkpoint(opts["policy"], trust=opts["trust_remote_code"])
+            tokenizer = tuned.tokenizer()
             if (
                 tuned.config.model_type != base.config.model_type
-                or tuned.tokenizer().get_vocab() != tok.get_vocab()
+                or tokenizer.get_vocab() != tok.get_vocab()
+                or tokenizer.special_tokens_map != tok.special_tokens_map
+                or any(
+                    encode(
+                        r["original"],
+                        tokenizer,
+                        tuned.profile,
+                        opts["raw"],
+                        opts["max_length"],
+                    )["pair_id"]
+                    != r["pair_id"]
+                    for r in rows
+                )
             ):
                 raise ValueError(
-                    "full policy must match reference architecture and tokenizer vocabulary"
+                    "full policy must match reference architecture and tokenization"
                 )
             model = tuned.load(device)
             policy = tuned.identity()
         elif opts["adapter"]:
+            if initial and initial != "base":
+                model = base.load(device, opts["nf4"])
             model = base.attach(model, opts["adapter"])
-            policy = {
-                "base": reference,
-                "adapter_digest": files_digest(
-                    opts["adapter"], ["adapter*.json", "*.safetensors"]
-                ),
-            }
+            policy = {"base": policy, "adapter_digest": adapter_digest(opts["adapter"])}
         adapted = (
             score_rows(model, tok, rows, device, budget)
             if opts["adapter"] or opts["policy"]
             else original
         )
         results, blind, key = [], [], []
-        rng = random.Random(42)
-        for index, (r, b, p) in enumerate(zip(rows, original, adapted)):
+        rng = random.SystemRandom()
+        for r, b, p in zip(rows, original, adapted):
             bm, pm = b["chosen"] - b["rejected"], p["chosen"] - p["rejected"]
             delta = pm - bm
             z = -opts["beta"] * delta
@@ -197,9 +223,10 @@ def evaluate(opts, base, tok, prefs):
             results.append(item)
             if budget:
                 flip = rng.choice((True, False))
+                item_id = uuid4().hex
                 blind.append(
                     {
-                        "id": index,
+                        "id": item_id,
                         "prompt": r["prompt"],
                         "a": (p if flip else b)["text"],
                         "b": (b if flip else p)["text"],
@@ -207,7 +234,7 @@ def evaluate(opts, base, tok, prefs):
                 )
                 key.append(
                     {
-                        "id": index,
+                        "id": item_id,
                         "policy_side": "a" if flip else "b",
                         "group_id": r["group_id"],
                     }

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -81,6 +82,12 @@ def files_digest(root, patterns):
     return hashed.hexdigest()
 
 
+def adapter_digest(directory):
+    return files_digest(
+        directory, ["adapter*.json", "*.safetensors", "adapter_model.bin"]
+    )
+
+
 class Checkpoint:
     def __init__(self, model, revision=None, trust=False, inspect_only=False):
         self.local = Path(model).is_dir()
@@ -118,6 +125,19 @@ class Checkpoint:
         if getattr(self.config, "quantization_config", None):
             raise ValueError("use an unquantized Safetensors checkpoint")
         return self.profile
+
+    def weight_memory(self):
+        profile = self.require_profile()
+        with torch.device("meta"):
+            model = profile.loader.from_config(
+                self.config, trust_remote_code=self.trust
+            )
+        count = sum(p.numel() for p in model.parameters())
+        return {
+            "parameters": count,
+            "bf16_bytes": 2 * count,
+            "nf4_min_bytes": (count + 1) // 2,
+        }
 
     def tokenizer(self):
         saved = get_tokenizer_config(self.name, revision=self.revision)
@@ -234,6 +254,8 @@ class Checkpoint:
             raise ValueError(f"adapter expects base {base!r}, selected {self.name!r}")
         if config.revision and self.revision and config.revision != self.revision:
             raise ValueError("adapter base revision differs from selected checkpoint")
-        return PeftModel.from_pretrained(
-            model, directory, is_trainable=trainable, local_files_only=True
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="Found missing adapter keys")
+            return PeftModel.from_pretrained(
+                model, directory, is_trainable=trainable, local_files_only=True
+            )

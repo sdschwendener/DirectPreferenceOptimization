@@ -81,8 +81,17 @@ struct Training {
     batch_size: u32,
     #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u32).range(1..))]
     eval_steps: u32,
+    /// Publish the checkpoint with the lowest validation loss.
+    #[arg(long, requires = "eval_data")]
+    best: bool,
+    /// Stop after N evaluations without improvement. Implies --best.
+    #[arg(long, requires="eval_data", value_parser=clap::value_parser!(u32).range(1..))]
+    patience: Option<u32>,
     #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u32).range(1..))]
     save_steps: u32,
+    /// Keep the latest N completed training checkpoints.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    save_total_limit: Option<u32>,
     #[arg(long, default_value_t = 42)]
     seed: u32,
     #[arg(long, value_enum, default_value = "cuda")]
@@ -104,6 +113,9 @@ struct Evaluate {
     adapter: Option<String>,
     #[arg(long)]
     policy: Option<String>,
+    /// Compare against the starting adapter directory or explicitly select "base".
+    #[arg(long, requires = "adapter")]
+    reference: Option<String>,
     #[arg(long, default_value_t=0.1, value_parser=positive)]
     beta: f64,
     /// Greedily decode up to this many tokens for base and policy.
@@ -130,6 +142,9 @@ enum Action {
     #[command(name = "hf-inspect")]
     #[serde(rename = "hf-inspect")]
     Inspect {
+        /// Estimate weight memory from the model configuration.
+        #[arg(long)]
+        memory: bool,
         /// Show token IDs and completion masks for a valid pair (zero-based).
         #[arg(long, requires = "data")]
         show_pair: Option<usize>,

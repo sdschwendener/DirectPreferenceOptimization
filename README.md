@@ -83,6 +83,10 @@ and completion. The CLI rejects pairs that cannot be split at that boundary or
 that exceed `--max-length`. See `hf-train --help` for the remaining switches.
 Use `--device cpu` for small smoke checks. The published Qwen checkpoint
 requires substantially more memory than the offline test fixtures.
+`hf-inspect --model MODEL --memory` estimates BF16 weight bytes and a lower
+bound for NF4 without loading weights. CUDA training checks free memory for
+one copy of the base, or two for full training and adapter warm starts.
+Allow extra memory for gradients, optimizer state, activations and NF4 overhead.
 
 The output directory contains PEFT adapter Safetensors and tokenizer files.
 Use the matching base checkpoint and `PeftModel.from_pretrained(base, adapter_path)`
@@ -117,9 +121,10 @@ model=Qwen/Qwen3.5-9B
 * **Evaluation.** `pairs.jsonl` contains token counts, base and policy scores, and
   reference-relative margins. `summary.json` includes mean DPO loss, win and tie
   counts, and results by source and sequence length. `--generate N` also reports
-  greedy exact match and truncation. Label a retention set with its own source.
+  greedy exact match and truncation. Truncated answers receive zero exact-match
+  credit. Label a retention set with its own source.
   For human comparisons, give reviewers `blind.jsonl` and collect one JSONL vote
-  per ID with a `winner` of `a`, `b`, or `tie`. Run
+  per item with its unique `id` and a `winner` of `a`, `b`, or `tie`. Run
   `hf-judge --report validation --ratings votes.jsonl` to compute a paired score
   and a group-bootstrap interval. Keep `answer-key.jsonl` with the evaluator.
 * **Training modes.** The default trains attention LoRA adapters. Use `--full`
@@ -127,16 +132,26 @@ model=Qwen/Qwen3.5-9B
   checkpoint as `hf-eval --policy DIR`. Use `hf-train --adapter DIR` to continue
   from a previous adapter and select `--reference base` or `--reference initial-adapter`
   (the warm-start default). These references are frozen throughout the run.
+  For evaluation of a policy trained against the initial adapter, supply
+  `hf-eval --adapter POLICY --reference STARTING_ADAPTER` with the same beta and
+  quantization settings. Use `--reference base` for a comparison to the original base.
   `--precompute-reference` caches scores in the run directory. `--batch-size`
   and `--gradient-accumulation-steps` control the effective training batch.
 * **QLoRA.** Install `bitsandbytes==0.49.2` into the backend environment and
   pass `--nf4` to train or evaluate with a 4-bit frozen base loaded from
   unquantized Safetensors. Use the same quantization mode for comparisons.
+* **Validation.** With `--eval-data FILE`, use `--best` to publish the policy
+  with the lowest validation loss. `--patience N` also stops after N evaluations
+  without improvement. Set `--eval-steps` to the interval between evaluations.
+  The best checkpoint is kept in addition to the most recent checkpoints when
+  needed. Reserve a separate test split for final evaluation.
 * **Recovery.** Training saves `manifest.json`, `metrics.jsonl`, and numbered
   checkpoints in `OUTPUT.run` or `--run-dir DIR`. After interruption, repeat
   the training command with `--resume-from DIR/checkpoint-STEP` using the
-  latest completed checkpoint and the original total step budget. The worker
-  checks the run identity, holds a single-writer lock and publishes completed
+  latest completed checkpoint and the original total step budget. Use
+  `--save-total-limit N` to keep the newest N checkpoints. Resume requires the
+  same training code, matching run identity and intact checkpoint checksums.
+  The worker holds a single-writer lock and publishes completed
   checkpoints and the final policy by directory rename. Completed policies and
   reports require fresh output paths. Run locking currently targets POSIX systems.
 * **GGUF.** Use `hf-export --model BASE --adapter DIR --converter
