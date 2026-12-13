@@ -99,6 +99,8 @@ def main(binary):
                         torch.testing.assert_close(frozen, baseline["held_out"][0], rtol=0, atol=1e-5)
                     result = {s: summarize(measure(adapter, tokenizer, rows), baseline[s])
                               for s, rows in splits.items()}
+                    direction = 1 if control == "original" else -1
+                    assert direction * result["held_out"]["margin_delta"] > 0
                     print(json.dumps(dict(model=name, seed=seed, labels=control, **result)), flush=True)
 
 
