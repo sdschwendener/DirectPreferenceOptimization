@@ -65,7 +65,8 @@ def train(opts, base, tok, training, validation):
     cuda = opts["device"] == "cuda"
     if cuda and torch.cuda.is_available():
         memory = base.weight_memory()
-        copies = 2 if opts["full"] or opts["adapter"] else 1
+        # Full training keeps a float32 policy beside the BF16 reference.
+        copies = 3 if opts["full"] else 2 if opts["adapter"] else 1
         minimum = copies * memory["nf4_min_bytes" if opts["nf4"] else "bf16_bytes"]
         free, _ = torch.cuda.mem_get_info()
         if minimum > free:
@@ -111,7 +112,7 @@ def train(opts, base, tok, training, validation):
         if output.exists():
             raise FileExistsError(output)
         set_seed(opts["seed"])
-        model = base.load(opts["device"], opts["nf4"])
+        model = base.load(opts["device"], opts["nf4"], master=opts["full"])
         if opts["nf4"]:
             model = prepare_model_for_kbit_training(
                 model, gradient_checkpointing_kwargs={"use_reentrant": False}
@@ -247,6 +248,9 @@ def train(opts, base, tok, training, validation):
             trainer._load_from_checkpoint(str(checkpoint))
         with publish_directory(output) as stage:
             if opts["full"]:
+                # Training needed float32; the published weights stay BF16 as before.
+                if cuda:
+                    model.to(torch.bfloat16)
                 model.save_pretrained(
                     stage, save_original_format=base.config.model_type != "qwen3_5"
                 )
@@ -268,7 +272,8 @@ def train(opts, base, tok, training, validation):
                 "best_step": best,
                 "best_eval_loss": trainer.state.best_metric,
                 "operation": "full-dpo" if opts["full"] else "lora-dpo",
-                "dtype": "nf4" if opts["nf4"] else ("bf16" if cuda else "fp32"),
+                "dtype": "nf4" if opts["nf4"] else ("bf16" if cuda and not opts["full"] else "fp32"),
+                "compute": "bf16" if cuda else "fp32",
                 "metrics": result.metrics,
                 "tokens_per_second": trainer._total_train_tokens
                 / max(result.metrics["train_runtime"], 1e-9),
