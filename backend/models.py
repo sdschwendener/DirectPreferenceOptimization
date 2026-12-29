@@ -159,7 +159,9 @@ class Checkpoint:
             tok.pad_token = tok.eos_token
         return tok
 
-    def load(self, device, nf4=False):
+    def load(self, device, nf4=False, master=False):
+        """Load the checkpoint. With `master`, keep float32 weights on CUDA too, so
+        optimizer steps smaller than BF16 resolution are not rounded away."""
         profile = self.require_profile()
         cuda = device == "cuda"
         if cuda and (
@@ -193,7 +195,7 @@ class Checkpoint:
             config=self.config,
             trust_remote_code=self.trust,
             use_safetensors=True,
-            dtype=torch.bfloat16 if cuda else torch.float32,
+            dtype=torch.bfloat16 if cuda and not master else torch.float32,
             output_loading_info=True,
             **extra,
         )

@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import torch
 from models import Checkpoint
@@ -139,6 +140,16 @@ def main(binary):
                     legacy, state_dict=legacy_weights, save_original_format=False
                 )
                 restored = Checkpoint(str(legacy)).load("cpu").state_dict()
+                # Full training must keep float32 weights on CUDA. Loading does not
+                # move weights to the device, so a CPU-only machine can check this.
+                with (
+                    mock.patch("torch.cuda.is_available", return_value=True),
+                    mock.patch("torch.cuda.is_bf16_supported", return_value=True),
+                ):
+                    lora = Checkpoint(str(base)).load("cuda")
+                    full = Checkpoint(str(base)).load("cuda", master=True)
+                assert {p.dtype for p in lora.parameters()} == {torch.bfloat16}
+                assert {p.dtype for p in full.parameters()} == {torch.float32}
                 for key, weight in model.state_dict().items():
                     torch.testing.assert_close(restored[key], weight, atol=0, rtol=0)
             reloaded = PeftModel.from_pretrained(

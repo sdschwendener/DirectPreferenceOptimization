@@ -66,7 +66,7 @@ representative test set. Full-size checkpoints still need GPU validation.
 
 | Goal | Command or flag |
 | --- | --- |
-| Update all language model weights | `hf-train --full`, then `hf-eval --policy DIR` |
+| Update all language model weights | `hf-train --full`, then `hf-eval --policy DIR`. On CUDA the policy trains in FP32 with BF16 compute, so small updates are kept; the saved model is BF16 |
 | Train LoRA on a 4-bit base | Install `bitsandbytes==0.49.2` and use `--nf4` for training and evaluation |
 | Select the best checkpoint | `hf-train --eval-data FILE --best`. Add `--patience N` for early stopping |
 | Export GGUF | `hf-export` with the llama.cpp converter. GGUF is export-only. |
